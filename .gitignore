@@ -1,0 +1,6 @@
+__pycache__/
+out/
+assets/
+analysis/
+.venv/
+.DS_Store
