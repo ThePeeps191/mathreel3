@@ -39,7 +39,7 @@ MOOD = [
     (T_DROP - 0.02, (190, 85, 200), (255, 140, 140), 1.28),
     (T_DROP + 0.06, (235, 120, 210), (255, 185, 140), 1.75),
     (T_DROP + 1.5, (185, 85, 215), (255, 125, 150), 1.3),
-    (T_TOP, (195, 90, 220), (255, 135, 150), 1.36),
+    (bar(11) + 2 * BEAT, (195, 90, 220), (255, 135, 150), 1.36),
     (T_RADIO - 0.02, (210, 100, 220), (255, 150, 150), 1.45),
     (T_RADIO + 0.05, (240, 130, 220), (255, 190, 150), 1.9),
     (T_RADIO + 1.3, (110, 66, 190), (205, 88, 160), 1.12),
@@ -72,6 +72,31 @@ def build_energy(path, dur):
     return env
 
 
+def build_voice(path, dur):
+    """How loud the singing is, per output frame (0..1): the lines glow with the voice before the drums are back."""
+    import librosa
+    import scipy.signal as ss
+    y, sr = librosa.load(path, sr=22050, mono=True)
+    yh = librosa.effects.harmonic(y, margin=3.0)
+    v = ss.sosfilt(ss.butter(4, [350, 3200], btype="band", fs=sr, output="sos"), yh)
+    hop = 256
+    rms = librosa.feature.rms(y=v, frame_length=1024, hop_length=hop)[0]
+    tt = librosa.times_like(rms, sr=sr, hop_length=hop)
+    lv = 20 * np.log10(rms + 1e-6)
+    lo, hi = np.percentile(lv[tt < 11 / RATE], 35), np.percentile(lv[tt < 11 / RATE], 97)
+    n = int(dur * FPS) + 3
+    raw = np.clip((np.interp(np.arange(n) / FPS, tt, lv) - lo) / (hi - lo), 0, 1)
+    out = np.zeros(n)
+    for i in range(n):                                           # quick up, slow down
+        out[i] = max(raw[i], (out[i - 1] if i else 0) * 0.86)
+    return out
+
+
+def who_sings(t):
+    """1 while the answering voice has the line, else 0 (bars 0-3)."""
+    return 1 if (3.85 <= t < 5.0) or (9.0 <= t < 10.7) else 0
+
+
 # ───────────────────────── the camera ─────────────────────────
 def _pchip(keys, log=False):
     ts = [k[0] for k in keys]
@@ -81,14 +106,15 @@ def _pchip(keys, log=False):
 
 
 # how close the camera is: it backs away as they part, leans in from the kick, then closes in bar by bar as they climb
-ZOOM = _pchip([(-2, 1.22), (0, 1.22), (3.2, 1.12), (6.0, 1.0), (10.6, 0.92), (T_KICK, 0.92), (T_KICK + 0.45, 1.0),
+ZOOM = _pchip([(-2, 1.5), (0, 1.5), (1.3, 1.28), (3.2, 1.12), (6.0, 1.0), (10.6, 0.92), (T_KICK, 0.92), (T_KICK + 0.45, 1.0),
                (bar(5), 0.98), (bar(6), 1.06), (T_RISE, 1.16), (21.0, 1.32),
                (T_DROP, 1.42), (T_DROP + 0.25, 1.62), (T_DROP + 1.0, 1.36), (bar(9), 1.4), (bar(10), 1.7),
-               (bar(11), 2.0), (T_TOP - 0.1, 2.05), (T_TOP + 0.45, 1.3), (T_RADIO, 1.15), (T_RADIO + 9, 1.15)], log=True)
+               (bar(11), 2.0), (bar(11) + 2 * BEAT - 0.1, 2.05), (T_TOP, 2.12), (T_TOP + 0.2, 1.7), (T_RADIO, 1.3),
+               (T_RADIO + 9, 1.3)], log=True)
 ANCH_X = _pchip([(-2, 640), (T_DROP, 640), (T_DROP + 0.7, 580), (bar(9), 590), (bar(10), 610), (bar(11), 620),
-                 (T_TOP, 600), (T_TOP + 0.5, 470), (T_RADIO, 440), (T_RADIO + 9, 440)])
+                 (bar(11) + 2 * BEAT, 600), (T_TOP, 600), (T_TOP + 0.25, 520), (T_RADIO, 460), (T_RADIO + 9, 460)])
 ANCH_Y = _pchip([(-2, 960), (T_DROP, 960), (T_DROP + 0.7, 1090), (bar(9), 1060), (bar(10), 1010), (bar(11), 980),
-                 (T_TOP, 900), (T_TOP + 0.5, 860), (T_RADIO, 940), (T_RADIO + 9, 940)])
+                 (bar(11) + 2 * BEAT, 900), (T_TOP, 900), (T_TOP + 0.25, 880), (T_RADIO, 940), (T_RADIO + 9, 940)])
 
 _CT = np.arange(-1.5, DUR + 1.0, 1 / 240)
 _tx = g.x_tip(_CT)
@@ -108,7 +134,8 @@ def _lag(v, tau=0.055):
 _CAMX, _CAMY = _lag(_tx), _lag(_ty)
 
 
-T_PULL, PULL = T_RADIO - 0.42, 0.56     # the camera falls back so that the whole picture is there on the last crash
+T_PULL, PULL = T_TOP - 0.15, 0.78       # the camera falls back before the last stroke, so the whole picture is
+                                        # there, and the stroke stays in frame, when the last crash lands
 T_DIS = DUR - 1.9                       # the picture lets go
 
 
@@ -116,6 +143,9 @@ class View:
     def __init__(self, t):
         tc = min(t, T_RADIO)
         z = ZOOM(tc)
+        for o in T_OH:                                           # a small lean-in on each "oh"
+            if o <= tc < o + 0.6:
+                z *= 1 + 0.035 * math.exp(-(tc - o) / 0.13)
         self.z = z
         sx, sy = BX * z, BY * z
         wx, wy = float(np.interp(tc, _CT, _CAMX)), float(np.interp(tc, _CT, _CAMY))
@@ -169,8 +199,11 @@ def mini_note(s):
 
 # calls along the thread: (leaves, arrives, who sends, how far it gets, size)
 CALLS = [
-    (0.95, bar(1), "p", 1.0, 1.0),              # "... never leave me behind"
+    (0.24, 0.72, "p", 1.0, 0.6), (0.8, 1.32, "c", 1.0, 0.6), (1.4, 2.04, "p", 1.0, 0.65),        # still talking
+    (1.72, 2.5, "c", 1.0, 0.65),
+    (2.3, bar(1), "p", 1.0, 1.0),               # "... never leave me behind"
     (3.95, 4.85, "c", 1.0, 0.8),                # (never leave me)
+    (4.95, bar(2), "p", 1.0, 0.6),
     (6.15, 8.75, "p", 0.66, 1.0),               # "... so hard to find": it does not get there
     (9.15, 10.5, "c", 0.36, 0.85),              # (so hard to find): neither does this one
     (T_KICK + 0.18, bar(5), "p", 1.0, 1.3),     # "I'll take your hand and hold it closer to mine"
@@ -193,7 +226,8 @@ def cyan_life(t):
 
 class Scene:
     def __init__(self):
-        self.env = build_energy(A("out", "clip.wav"), DUR)
+        self.env = build_energy(A("out", "clip_out.wav"), (DUR - T_START) / RATE)
+        self.voice = build_voice(A("out", "clip_out.wav"), (DUR - T_START) / RATE)
         tf_i = skia.Typeface.MakeFromFile(first_font("/System/Library/Fonts/Supplemental/Georgia Italic.ttf",
                                                      mpl_font("DejaVuSerif-Italic.ttf")))
         tf_s = skia.Typeface.MakeFromFile(mpl_font("STIXGeneralItalic.ttf"))
@@ -207,9 +241,10 @@ class Scene:
             "k1": tex_image(r"$k=1.5$", 46),
             "k2": tex_image(r"$k=3$", 46),
             "k3": tex_image(r"$k=6$", 46),
+            "k4": tex_image(r"$k=4$", 46),
             "e1": tex_image(r"$x\leq 0:\quad y=0.4x\pm\sqrt{22^{2}-(x+22)^{2}}$", 46),
-            "e2": tex_image(r"$0<x\leq\frac{28\pi}{3}:\quad y=6x\mp\frac{7.5}{k}\,\sin kx,\quad k=1.5,\ 3,\ 6$", 46),
-            "e3": tex_image(r"$x>\frac{28\pi}{3}:\quad y=56\pi-\frac{1}{15}(x-\frac{28\pi}{3})^{2}$", 46),
+            "e2": tex_image(r"$0<x\leq\frac{37\pi}{4}:\quad y=6x\mp\frac{7.5}{k}\,\sin kx,\quad k=1.5,\ 3,\ 6,\ 4$", 46),
+            "e3": tex_image(r"$x>\frac{37\pi}{4}:\quad y=\frac{111\pi}{2}-\frac{1}{15}(x-\frac{37\pi}{4})^{2}$", 46),
         }
         rng = np.random.default_rng(31)
         self.bokeh = [dict(x=rng.uniform(0, W), y=rng.uniform(0, H), r=rng.uniform(14, 80), a=rng.uniform(0.045, 0.14),
@@ -231,6 +266,23 @@ class Scene:
         self.sp_vx, self.sp_vy = np.cos(ang) * spd - 22, np.sin(ang) * spd - 14
         self.sp_life = rng.uniform(0.35, 1.3, n)
         self.sp_r = rng.uniform(1.3, 3.8, n)
+        r2 = np.random.default_rng(77)                           # everything new draws from its own dice
+        t0 = np.concatenate([np.arange(-1.3, 0, 1 / 50), np.full(34, g.T_V)])
+        x0 = g.x_tip(t0)
+        m = len(t0)
+        a2 = r2.uniform(0, 2 * math.pi, 2 * m)
+        s2 = np.where(np.repeat(t0, 2) == g.T_V, r2.uniform(60, 300, 2 * m), r2.uniform(10, 95, 2 * m))
+        self.sp_t = np.concatenate([np.repeat(t0, 2), self.sp_t])
+        self.sp_x = np.concatenate([np.repeat(x0, 2), self.sp_x])
+        self.sp_y = np.concatenate([np.stack([g.pink(x0), g.cyan(x0)], axis=1).reshape(-1), self.sp_y])
+        self.sp_which = np.concatenate([np.tile([0, 1], m), self.sp_which])
+        self.sp_vx = np.concatenate([np.cos(a2) * s2 - 22, self.sp_vx])
+        self.sp_vy = np.concatenate([np.sin(a2) * s2 - 14, self.sp_vy])
+        self.sp_life = np.concatenate([np.where(np.repeat(t0, 2) == g.T_V, r2.uniform(0.7, 1.3, 2 * m), r2.uniform(0.35, 1.3, 2 * m)), self.sp_life])
+        self.sp_r = np.concatenate([r2.uniform(1.3, 3.8, 2 * m), self.sp_r])
+        order = np.argsort(self.sp_t, kind="stable")
+        for name in ("sp_t", "sp_x", "sp_y", "sp_which", "sp_vx", "sp_vy", "sp_life", "sp_r"):
+            setattr(self, name, getattr(self, name)[order])
         # little hearts and little notes: (born, world x, world y, vx, vy px/s, size, life, spin, kind, tint)
         self.float = []
         for _ in range(38):                                   # the drop: "my heart's a stereo"
@@ -238,7 +290,7 @@ class Scene:
             sp = rng.uniform(140, 620)
             self.float.append((T_DROP + rng.uniform(0, 0.12), 0.0, 0.0, math.cos(ang) * sp + 150, math.sin(ang) * sp - 260,
                                rng.uniform(12, 36), rng.uniform(1.0, 2.1), rng.uniform(-35, 35), "h", rng.uniform()))
-        for tc, xc, pink_front, on_beat in g.CROSS:
+        for tc, xc, pink_front, on_beat, on_oh in g.CROSS:
             if not on_beat:
                 continue
             kind = "h" if tc < T_NOTE - 0.2 else "n"           # hearts, then notes from "... in every note"
@@ -253,6 +305,12 @@ class Scene:
             xn = float(g.x_tip(tb))
             self.float.append((tb, xn, float(g.center(xn)), rng.uniform(-150, 240), rng.uniform(-420, -120),
                                rng.uniform(20, 38), rng.uniform(1.0, 1.7), rng.uniform(-30, 30), "n", rng.uniform()))
+        for tc, xc, pink_front, on_beat, on_oh in g.CROSS:     # a note off each "oh" that is not on a beat
+            if on_oh and not on_beat:
+                for _ in range(2):
+                    side = r2.choice([-1, 1])
+                    self.float.append((tc, xc, float(g.center(xc)), side * r2.uniform(60, 190) + 60, r2.uniform(-260, -40),
+                                       r2.uniform(16, 30), r2.uniform(0.9, 1.6), r2.uniform(-30, 30), "n", r2.uniform()))
         # when the picture lets go: (world x, world y, colour, delay, life, vx, vy, size)
         self.dust = []
         idx = np.searchsorted(g.ARC, rng.uniform(0, g.ARC[-1], 760))
@@ -277,6 +335,9 @@ class Scene:
         radial(cv, W * (0.12 + 0.09 * math.cos(t * 0.29)), H * (0.76 + 0.05 * math.sin(t * 0.21)), 940, a,
                (0.19 + 0.04 * e) * s)
         radial(cv, W * 0.5 + 120 * math.sin(t * 0.5), 980, 760, mix(a, b, 0.5), (0.08 + 0.06 * e) * s)
+        if t < 2.5:                                              # where they parted
+            radial(cv, float(v.X(-2 * g.R)), float(v.Y(float(g.center(-2 * g.R)))), 300, (255, 190, 215),
+                   0.5 * math.exp(-(t - g.T_V) / 0.55))
         if tips is not None:
             (px, py), (cx_, cy_), vis = tips
             radial(cv, px, py, 360, PINK_GLOW, (0.13 + 0.06 * e) * vis)
@@ -378,6 +439,15 @@ class Scene:
         band.addPoly([skia.Point(float(a), float(b)) for a, b in zip(X, YP)] +
                      [skia.Point(float(a), float(b)) for a, b in zip(X[::-1], YC[::-1])], True)
         cv.drawPath(band, paint(mix(PINK, CYAN, 0.5), 0.06, add=True))
+        warm = 0.17 * (1 - smooth(1.0, 9.0, t)) * (1 + 0.5 * self.vg)
+        if warm > 0.004 and nh >= 3:                            # ... and it is warm while they are still near
+            top, bot = float(YP[:nh].min()), float(YC[:nh].max())
+            sh = skia.GradientShader.MakeLinear([skia.Point(0, top), skia.Point(0, bot)],
+                                                [col(PINK, warm), col((190, 80, 240), warm * 0.75), col(CYAN, warm * 0.8)],
+                                                [0.0, 0.5, 1.0])
+            pw = skia.Paint(AntiAlias=True, Shader=sh, BlendMode=skia.BlendMode.kPlus)
+            pw.setMaskFilter(skia.MaskFilter.MakeBlur(skia.kNormal_BlurStyle, 6))
+            cv.drawPath(poly(np.concatenate([X[:nh], X[:nh][::-1]]), np.concatenate([YP[:nh], YC[:nh][::-1]]), True), pw)
         if nb - nh > 3:                                         # the pockets between them glow, and swell on the beat
             m = slice(nh - 1, nb)
             pocket = skia.Path()
@@ -398,7 +468,8 @@ class Scene:
             cv.drawPath(head, p)
 
         # glow: full while they are apart, tighter once they are close (two wide glows side by side turn to fog)
-        for ys, gc, k in ((YP, PINK_GLOW, 1.0), (YC, CYAN_GLOW, cl)):
+        sing = (1 + 0.5 * self.vg * (1 - self.singer), 1 + 0.5 * self.vg * self.singer)
+        for ys, gc, k in ((YP, PINK_GLOW, sing[0]), (YC, CYAN_GLOW, cl * sing[1])):
             if nh >= 2:
                 path = poly(X[:nh], ys[:nh])
                 cv.drawPath(path, paint(gc, 0.34 * glow * k, width=27 * wk, blur=19 * wk, add=True))
@@ -425,7 +496,7 @@ class Scene:
         d = YP - YC
         far = v.rv > 0.3
         lo = int(np.searchsorted(g.T_CROSS, 0))
-        for ci, (tc, xc, pink_front, on_beat) in enumerate(g.CROSS):
+        for ci, (tc, xc, pink_front, on_beat, on_oh) in enumerate(g.CROSS):
             if xc >= x_end - 1e-6:
                 break
             if xc < xs[0] or xc > xs[-1] or xc >= g.XS - 1e-6:
@@ -515,6 +586,15 @@ class Scene:
                 fade = smooth(0, 0.1, u) * (1 - smooth(0.5, 1.0, u)) * (0.75 + 0.25 * math.sin(t * 31))
             x_, y_ = pt(uu if who == "p" else 1 - uu)
             c = PINK if who == "p" else CYAN
+            if reach < 1 and u > 0.62:                           # it gives out: a few embers fall away
+                er = np.random.default_rng(int(t0 * 100))
+                for _ in range(9):
+                    ea, es, el = er.uniform(0, 6.283), er.uniform(20, 95), er.uniform(0.45, 1.0)
+                    age = (u - 0.62) * (t1 - t0) - er.uniform(0, 0.25)
+                    if 0 < age < el:
+                        q = 1 - age / el
+                        cv.drawCircle(x_ + math.cos(ea) * es * age, y_ + math.sin(ea) * es * age + 70 * age * age,
+                                      2.6 * q + 0.6, paint(mix(c, (255, 255, 255), 0.4), 0.85 * q * vis, add=True))
             cv.drawCircle(x_, y_, 30 * size, paint(c, 0.66 * fade * vis, blur=13, add=True))
             cv.drawCircle(x_, y_, 7.0 * size, paint((255, 255, 255), 0.95 * fade * vis, add=True))
             tail_dir = 1 if who == "p" else -1
@@ -547,11 +627,14 @@ class Scene:
         soft = 0.7 if t >= T_DROP else 1.0                      # close together now: less glare, so both stay readable
         size = clamp(v.z / 1.1, 0.5, 1.0) * (1 - 0.45 * v.rv)
         both = [(px, py, PINK, PINK_GLOW, vis), (px, cy_, CYAN, CYAN_GLOW, vis * cl)]
+        lift = (1 + 0.4 * self.vg * (1 - self.singer), 1 + 0.4 * self.vg * self.singer)
         if t >= T_TOP:                                           # the same point now: side by side
             k = 6.5 * size
             both = [(px + 0.7 * k, py - k, PINK, PINK_GLOW, vis), (px - 0.7 * k, py + k, CYAN, CYAN_GLOW, vis)]
-        for x, y, c, gc, a in both:
-            r = (13.5 + 3.2 * max(0.0, e - 0.2) + 5 * flare) * (0.82 + 0.18 * v.wk) * size
+        for (x, y, c, gc, a), up in zip(both, lift):
+            r = (13.5 + 3.2 * max(0.0, e - 0.2) + 5 * flare) * (0.82 + 0.18 * v.wk) * size * (1 + 0.22 * (up - 1))
+            if up > 1.02:
+                radial(cv, x, y, 210, gc, 0.2 * (up - 1) / 0.4)
             if flare > 0.02:
                 radial(cv, x, y, 150 * flare + 50, gc, 0.45 * flare)
             cv.drawCircle(x, y, r * 3.2, paint(gc, (0.32 + 0.14 * e) * a * soft, blur=r * 1.5, add=True))
@@ -591,7 +674,8 @@ class Scene:
         """A small star every time they cross; bigger when it lands on a beat."""
         lo = int(np.searchsorted(g.T_CROSS, t - 0.4))
         hi = int(np.searchsorted(g.T_CROSS, t, side="right"))
-        for tc, xc, pink_front, on_beat in g.CROSS[lo:hi]:
+        for tc, xc, pink_front, on_beat, on_oh in g.CROSS[lo:hi]:
+            on_beat = on_beat or on_oh
             d = t - tc
             life = 0.4 if on_beat else 0.24
             if not 0 <= d < life:
@@ -727,6 +811,8 @@ class Scene:
         self.e = e
         v = View(t)
         self.v = v
+        self.vg = float(self.voice[min(i, len(self.voice) - 1)]) * (1 - smooth(T_KICK - 0.4, T_KICK, t))
+        self.singer = who_sings(t)
         ts = self.tip_state(min(t, T_RADIO))
         self.ts = ts
         xt, yp, yc = ts
@@ -772,7 +858,7 @@ class Scene:
         if t >= T_TOP:
             return []
         px, py, cy_ = float(v.X(xt)), float(v.Y(yp)), float(v.Y(yc))
-        first = (1 - smooth(T_DROP - 0.35, T_DROP - 0.1, t)) * smooth(0.3, 1.0, t)
+        first = 1 - smooth(T_DROP - 0.35, T_DROP - 0.1, t)
         second = smooth(T_DROP + 0.35, T_DROP + 0.85, t) * (1 - smooth(T_TOP - 0.35, T_TOP - 0.05, t))
         s, out = 0.66, []
         if first > 0.01:
@@ -783,14 +869,15 @@ class Scene:
                 h = img.height() * s
                 if yy < axis + 8 and yy + h > axis - 8:                 # keep clear of the x-axis
                     yy = axis - h - 12 if img is self.lbl["p1"] else axis + 14
-                out.append((img, clamp(px + 44, 24, W - img.width() * s - 44), clamp(yy, 420, 1640), c, a * k, s))
+                out.append((img, clamp(px + 76, 24, W - img.width() * s - 44), clamp(yy, 420, 1640), c, a * k, s))
         if second > 0.01:                                         # in the chorus they share one spot: stack the two
             top = clamp(min(py, cy_) - 215, 430, 1500)
             x = clamp(px + 70, 24, W - self.lbl["c2"].width() * s - 44)
             out.append((self.lbl["p2"], x, top - 72, PINK, second, s))
             out.append((self.lbl["c2"], x, top, CYAN, second, s))
-            for key, t0 in (("k1", T_DROP), ("k2", bar(9)), ("k3", bar(10))):       # k doubles with each bar
-                t1 = {"k1": bar(9), "k2": bar(10), "k3": T_TOP + 1}[key]
+            for key, t0, t1 in (("k1", T_DROP, bar(9)), ("k2", bar(9), bar(10)), ("k3", bar(10), bar(11)),
+                                ("k4", T_OH[0], T_TOP + 1)):
+                # k doubles with each bar, then eases off for the "oh"s
                 if t0 <= t < t1:
                     pop = 1 + 0.35 * math.exp(-(t - t0) / 0.12) * (t0 > T_DROP)
                     out.append((self.lbl[key], x, top + 74, (255, 236, 248), second, s * pop))
@@ -800,14 +887,14 @@ class Scene:
         for img, x, y, c, a, sc in self.rows:
             draw_tex(cv, img, x, y, mix(c, (255, 255, 255), 0.25), a, sc)
         if t >= T_RADIO:
-            a = smooth(T_RADIO + 1.0, T_RADIO + 1.7, t) * (1 - smooth(T_DIS - 0.2, T_DIS + 0.5, t))
+            a = smooth(T_RADIO + 0.8, T_RADIO + 1.4, t) * (1 - smooth(T_DIS - 0.2, T_DIS + 0.5, t))
             for key, y in (("e1", 1660.0), ("e2", 1716.0), ("e3", 1778.0)):
                 img = self.lbl[key]
-                s = 0.56
+                s = min(0.56, 980.0 / img.width())
                 draw_tex(cv, img, (W - img.width() * s) / 2, y, (244, 222, 250), 0.85 * a, s)
 
     LINES = [
-        (0.7, 3.4, "we drifted."),
+        (0.0, 3.4, "we drifted."),
         (5.9, 8.6, "i kept looking for you."),
         (9.2, 10.95, "you were looking too."),
         (13.2, 16.6, "and then, slowly,"),
@@ -820,7 +907,8 @@ class Scene:
             fo = 0.5
             if not (tin - 0.01 <= t <= tout + fo):
                 continue
-            a = smooth(tin, tin + 0.5, t) * (1 - smooth(tout, tout + fo, t))
+            first = tin <= 0.0
+            a = ((0.45 + 0.55 * smooth(T_START, T_START + 0.3, t)) if first else smooth(tin, tin + 0.5, t)) * (1 - smooth(tout, tout + fo, t))
             if a <= 0.004:
                 continue
             font = skia.Font(self.tf_i, 66)
@@ -831,7 +919,7 @@ class Scene:
                 font.setSubpixel(True)
                 wd = font.measureText(text)
             x = (W - wd) / 2
-            y = 322 + 14 * (1 - ease_out((t - tin) / 0.6))
+            y = 322 + (0 if first else 14 * (1 - ease_out((t - tin) / 0.6)))
             cv.drawString(text, x, y, font, paint((0, 0, 0), 0.75 * a, blur=11))
             cv.drawString(text, x, y, font, paint((255, 160, 220), 0.55 * a, blur=14, add=True))
             cv.drawString(text, x, y, font, paint((250, 246, 255), a))
@@ -839,7 +927,7 @@ class Scene:
     def overlay(self, cv, t):
         self.labels(cv, t)
         self.story(cv, t)
-        f = 1 - smooth(0.0, 0.3, t) if t < 0.5 else smooth(DUR - 0.55, DUR - 0.1, t)
+        f = smooth(DUR - 0.55, DUR - 0.1, t)                     # no fade-in: it starts on the first frame
         if f > 0.001:
             cv.drawRect(skia.Rect.MakeWH(W, H), paint((0, 0, 0), f))
 
@@ -855,7 +943,8 @@ class Renderer:
         self.bright = skia.ColorFilters.Matrix(m)
 
     def render(self, t, i=None):
-        i = int(round(t * FPS)) if i is None else i
+        """t is song time; i is the output frame (the reel plays RATE times faster than the song)."""
+        i = max(int(round((t - T_START) / RATE * FPS)), 0) if i is None else i
         cv = self.surf.getCanvas()
         self.scene.frame(cv, t, i)
         img = self.surf.makeImageSnapshot()                       # bloom
@@ -894,13 +983,14 @@ def main():
             skia.Image.fromarray(r.render(t), colorType=skia.kRGBA_8888_ColorType).save(A("out", "stills", f"t{t:06.2f}.png"))
             print("still", t)
     if args.render:
-        t_to = args.t_to or DUR
-        i0, i1 = int(round(args.t_from * FPS)), int(round(t_to * FPS))
+        t_to = args.t_to or DUR                                  # --from / --to are song times
+        i0 = max(int(round((args.t_from - T_START) / RATE * FPS)), 0)
+        i1 = int(round((t_to - T_START) / RATE * FPS))
         vf = "scale=out_color_matrix=bt709:out_range=tv,format=yuv420p"
         if args.small:
             vf = "scale=540:960:flags=area," + vf
         cmd = ["ffmpeg", "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgba", "-s", f"{W}x{H}", "-r", str(FPS), "-i", "-",
-               "-ss", f"{i0 / FPS}", "-i", A("out", "clip.wav"), "-map", "0:v", "-map", "1:a", "-vf", vf,
+               "-ss", f"{i0 / FPS}", "-i", A("out", "clip_out.wav"), "-map", "0:v", "-map", "1:a", "-vf", vf,
                "-c:v", "libx264", "-preset", "fast" if args.small else "slow", "-crf", "23" if args.small else "16",
                "-maxrate", "20M", "-bufsize", "40M", "-profile:v", "high",
                "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709",
@@ -908,7 +998,8 @@ def main():
                "-movflags", "+faststart", args.out]
         proc = subprocess.Popen(cmd, stdin=subprocess.PIPE)
         for i in range(i0, i1):
-            proc.stdin.write(r.render(i / FPS, i).tobytes())
+            # each frame is drawn for a moment 20 ms into its own slot, so a hit shows on the frame in which it sounds
+            proc.stdin.write(r.render(T_START + (i / FPS + 0.02) * RATE, i).tobytes())
             if (i - i0) % 150 == 0:
                 print(f"frame {i}/{i1}", flush=True)
         proc.stdin.close()
